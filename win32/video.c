@@ -55,7 +55,7 @@ void video_mix(int32_t *acc, int frames, int rate) {
 }
 static double movie_clock(Movie *m) {
     if (m->pcm && m->apos < m->nsamples) return m->apos / 44100.0;
-    return (plat_ticks() - m->t0) / 1000.0;
+    return (game_ms() - m->t0) / 1000.0;
 }
 
 static Movie *mov_of(CPU *c) { return (Movie *)com_host(ARG(0)); }
@@ -140,7 +140,7 @@ static uint32_t mms_SetState(CPU *c) {
     Movie *m = mov_of(c);
     if (ARG(1) == 1) {   /* STREAMSTATE_RUN */
         if (!m->playing) {
-            m->t0 = plat_ticks();
+            m->t0 = game_ms();
             if (m->pcm && dsound_ensure_audio()) { plat_audio_lock(); g_mov = m; m->playing = 1; plat_audio_unlock(); }
             else { m->playing = 1; free(m->pcm); m->pcm = NULL; }
         }

@@ -13,7 +13,6 @@ void plat_drawable_size(int *w, int *h);
 float plat_screen_aspect(void);
 void plat_restart(void);
 int plat_fps_cap(void);
-void plat_set_fps_cap(int cap);
 void plat_cycle_fps_cap(void);
 
 /* touch overlay */
@@ -22,7 +21,6 @@ void touch_event(SDL_Event *e);
 void touch_draw(void);
 void touch_gamepad(int active);   /* 1: a controller is connected/used -> hide the touch buttons */
 void touch_tick(void);
-void touch_sensor(const float *d);
 
 /* audio */
 typedef void (*AudioMixFn)(int16_t *out, int frames, void *ud);

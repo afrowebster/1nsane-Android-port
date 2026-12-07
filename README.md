@@ -95,7 +95,7 @@ and the SDL2 and GLES3 development packages; run it with `./insane game/app save
 
 The game's speed is the same at every frame rate (checked with the virtual clock at 30 and 120 fps).
 
-**Android**: tap the screen with **three fingers** to show the readout, **tap the readout** to step through
+**Android**: tap an empty part of the screen with **three fingers at once** to show the readout, **tap the readout** to step through
 the caps; three fingers again hides it. **Desktop**: **F11** steps through the caps (F9 is the game's camera
 key); `C2_PERF=1` shows the readout. The choice is saved (`fpscap` in `insane.cfg`).
 
@@ -137,4 +137,4 @@ about half as hard. Android Back is Esc (skips videos, pauses).
 
 `tools/lift.py` x86 -> C recompiler · `runtime/` memory, dispatch, x87 · `win32/` API reimplementations
 (`ddraw.c` DirectDraw/Direct3D on GLES 3, `video.c` DirectShow streams, `extra.c` registry, mmio,
-timers) · `platform/` SDL window, input, touch overlay · `android/` Gradle project.
+timers) · `platform/` SDL window, input, touch overlay · `tests/` (`make test`) · `android/` Gradle project.

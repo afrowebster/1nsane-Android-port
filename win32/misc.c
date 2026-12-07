@@ -73,9 +73,8 @@ static void spin_relief(uint64_t us) {
     if (ms == last_ms) { if (++n >= 200) { n = 0; usleep(250); } }
     else { last_ms = ms; n = 0; }
 }
-extern uint64_t plat_time_us(void);
 API(QueryPerformanceCounter) {
-    uint64_t us = plat_time_us();
+    uint64_t us = game_us_polled();
     spin_relief(us);
     gw32(ARG(0), (uint32_t)us); gw32(ARG(0) + 4, (uint32_t)(us >> 32));
     return 1;
@@ -300,7 +299,7 @@ API(SelectObject) { return 0x00040000u; }
 API(GetSystemPaletteUse) { return 1; }
 
 /* ---------------------------------------------------------------- winmm */
-API(timeGetTime) { return plat_ticks(); }
+API(timeGetTime) { return game_ms(); }
 API(waveOutOpen) { return 6; /* MMSYSERR_NODRIVER */ }
 API(waveOutGetID) { return 6; }
 API(timeSetEvent) { LOG("timeSetEvent(%u) unsupported", ARG(0)); return 0; }

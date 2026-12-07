@@ -7,6 +7,9 @@
  * the fixed-function texture stages, fog, alpha test and colour keys. */
 #include <math.h>
 #include "win32.h"
+#include "widescreen.h"
+#include "vertex.h"
+#include "drawqueue.h"
 #include "../platform/plat.h"
 
 #define DD_OK 0
@@ -68,15 +71,13 @@ static uint32_t vt_dd1, vt_dd7, vt_surf7, vt_surf1, vt_d3d7, vt_dev7, vt_vb7, vt
 static uint32_t g_dd_obj, g_dd1_obj, g_d3d_obj, g_dev_obj, g_gamma_obj;
 static Surf *g_primary;
 static int g_mode_w = 640, g_mode_h = 480, g_mode_bpp = 16;
-static int g_scale = 1;
-static int g_frame, g_logframe = -1;
-/* races draw fogged 3D, menus don't: a race is on screen while recent frames had fogged draws */
-static int g_fog_draws, g_fog_frames;
-static int g_hud_phase;
+static int g_scale = 1;   /* render targets are this many times the surface size */
+static int g_frame, g_logframe = -1;   /* frame counter; C2_D3DLOG=frame logs that frame */
+/* a race is on screen while recent frames looked like one (ds_Flip) */
+static int g_fog_draws, g_solid_draws, g_race_frames;   /* this frame; frames in a row that look like a race */
 static int g_ndraws, g_nrecorded;   /* GL draw calls / D3D draws (C2_PERF log) */
 static int nvar;                    /* shader variants (defined with variant()) */
-   /* a 2D draw happened this frame: later perspective draws are HUD models */
-static uint32_t g_race_ms;   /* frame counter; C2_D3DLOG=frame logs that frame */          /* render targets are this many times the surface size */
+static uint32_t g_race_ms;
 
 /* ---------------------------------------------------------------- GL helpers */
 static GLuint prog2d, vbo, ibo, vao;
@@ -86,7 +87,7 @@ static int gl_ready;
 
 /* performance readout: GL submission and swap time per frame (game time is the rest) */
 #include <time.h>
-static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000u + t.tv_nsec / 1000; }
+
 static uint64_t perf_gl_us;
 static float perf_fps, perf_game_ms, perf_gl_ms, perf_swap_ms;
 void d3d_perf(float *fps, float *game, float *gl, float *swap) { *fps = perf_fps; *game = perf_game_ms; *gl = perf_gl_ms; *swap = perf_swap_ms; }
@@ -300,7 +301,6 @@ static GLuint surf_texture(Surf *s, int ck) {
 }
 
 /* ---------------------------------------------------------------- 2D drawing (Blt) */
-typedef struct { float x, y, z, w; uint8_t c[4], s[4]; float u0, v0, u1, v1, fog; } GVert;
 
 static void bind_rt(Surf *d) {
     q_flush();
@@ -347,17 +347,13 @@ static void present(Surf *s) {
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0, 0, 0, 1); glColorMask(1, 1, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    /* fit, keeping the aspect ratio */
-    float sa = (float)s->w / s->h, da = (float)dw / dh;
-    int vw = dw, vh = dh;
-    if (da > sa) vw = (int)(dh * sa + 0.5f); else vh = (int)(dw / sa + 0.5f);
-    int vx = (dw - vw) / 2, vy = (dh - vh) / 2;
+    int r[4]; wide_fit(s->w, s->h, dw, dh, r);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
-    glBlitFramebuffer(0, 0, s->tw, s->th, vx, vy, vx + vw, vy + vh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBlitFramebuffer(0, 0, s->tw, s->th, r[0], r[1], r[0] + r[2], r[1] + r[3], GL_COLOR_BUFFER_BIT, GL_LINEAR);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    uint64_t ts = now_us();
+    uint64_t ts = real_us();
     plat_swap();
-    uint64_t te = now_us();
+    uint64_t te = real_us();
     {   static uint64_t last;
         if (last) {
             float frame = (te - last) / 1000.0f, gl = perf_gl_us / 1000.0f, sw = (te - ts) / 1000.0f, a = 0.1f;
@@ -370,7 +366,7 @@ static void present(Surf *s) {
     }
     plat_pump_events();
     {   static uint32_t t0, n;
-        uint32_t now = plat_ticks(); n++;
+        uint32_t now = (uint32_t)(real_us() / 1000); n++;
         if (!t0) t0 = now;
         if (now - t0 >= 5000) { LOG("fps %.1f (frame %d), per frame: %d D3D draws -> %d GL draw calls, %d shader variants", n * 1000.0 / (now - t0), g_frame,
             g_nrecorded / (int)n, g_ndraws / (int)n, nvar); t0 = now; n = 0; g_nrecorded = g_ndraws = 0; }
@@ -380,14 +376,7 @@ static void present(Surf *s) {
 int d3d_to_game(float fx, float fy, int *gx, int *gy) {
     int dw, dh; plat_drawable_size(&dw, &dh);
     if (dw <= 0 || dh <= 0) return 0;
-    float sa = (float)g_mode_w / g_mode_h, da = (float)dw / dh;
-    float vw = 1, vh = 1;
-    if (da > sa) vw = sa / da; else vh = da / sa;
-    float x = (fx - (1 - vw) / 2) / vw, y = (fy - (1 - vh) / 2) / vh;
-    if (x < 0) x = 0; if (x > 1) x = 1; if (y < 0) y = 0; if (y > 1) y = 1;
-    *gx = (int)(x * g_mode_w); *gy = (int)(y * g_mode_h);
-    if (*gx >= g_mode_w) *gx = g_mode_w - 1;
-    if (*gy >= g_mode_h) *gy = g_mode_h - 1;
+    wide_unfit(g_mode_w, g_mode_h, dw, dh, fx, fy, gx, gy);
     return 1;
 }
 
@@ -512,22 +501,11 @@ static uint32_t dd_SetDisplayMode(CPU *c) {
     LOG("render scale %d", g_scale);
     return DD_OK;
 }
-/* display modes: the screen's aspect ratio at a few heights (see the registry setup in extra.c);
-   640x480 too, which the menus always use */
-static const int mode_h[] = { 480, 600, 720, 768, 960 };
-int ddraw_wide_width(int h) {
-    float a = plat_screen_aspect();
-    if (a < 4.0f / 3.0f) a = 4.0f / 3.0f;
-    return ((int)(h * a + 4) / 8) * 8;
-}
-static int modes[6][2];
-static void make_modes(void) {
-    modes[0][0] = 640; modes[0][1] = 480;
-    for (int i = 0; i < 5; i++) { modes[i + 1][0] = ddraw_wide_width(mode_h[i]); modes[i + 1][1] = mode_h[i]; }
-}
+/* display modes: the menus' 640x480 and the race resolutions */
+static int modes[WIDE_MODES][2];
 static uint32_t enum_modes(CPU *c, uint32_t cb, uint32_t ctx, int v7) {
     uint32_t d = gmalloc(124);
-    make_modes();
+    wide_modes(plat_screen_aspect(), modes);
     int nm = sizeof modes / sizeof *modes;
     int ex_w = 0, ex_h = 0;
     if (getenv("C2_EXTRAMODE")) sscanf(getenv("C2_EXTRAMODE"), "%dx%d", &ex_w, &ex_h);
@@ -842,16 +820,17 @@ static uint32_t ds_BltFast(CPU *c) {
     if (d == g_primary) present(d);
     return DD_OK;
 }
-extern void plat_vclock_frame(void);
 static uint32_t ds_Flip(CPU *c) {
     Surf *s = S();
     Surf *b = s->back;
     if (ARG(1)) b = surf_of(ARG(1));
-    if (g_fog_draws >= 8) { if (++g_fog_frames >= 3) g_race_ms = plat_ticks(); } else g_fog_frames = 0;
-    g_fog_draws = 0;
-    g_hud_phase = 0;
+    /* a race: only races have fog, but the player can switch it off; then, a picture that is not the menus'
+       640x480 with more depth-tested draws than the loading screen's few */
+    int race = g_fog_draws >= 8 || (b && (b->w != 640 || b->h != 480) && g_solid_draws >= 8);
+    if (!race) g_race_frames = 0; else if (++g_race_frames >= 3) g_race_ms = game_ms();
+    g_fog_draws = g_solid_draws = 0;
     if (b) present(b);
-    plat_vclock_frame();
+    game_frame_shown();
     g_frame++;
     return DD_OK;
 }
@@ -924,271 +903,28 @@ static uint32_t d3d_EnumZBufferFormats(CPU *c) {
 
 /* ---- device state ---- */
 typedef struct {
-    uint32_t rs[256];
-    uint32_t tss[8][32];
+    D3DState s;
     Surf *tex[8];
     Surf *rt;
-    float world[16], view[16], proj[16];
-    struct { uint32_t x, y, w, h; float mn, mx; } vp;
-    float mat[17];                    /* diffuse 4, ambient 4, specular 4, emissive 4, power */
-    struct { uint32_t type; float d[4], s[4], a[4], pos[3], dir[3], range, falloff, att0, att1, att2, theta, phi; int on; } light[16];
     int in_scene;
 } Dev;
 static Dev dev;
 
-static void ident(float *m) { memset(m, 0, 64); m[0] = m[5] = m[10] = m[15] = 1; }
-static void dev_defaults(void) {
-    memset(&dev, 0, sizeof dev);
-    uint32_t *rs = dev.rs;
-    rs[4] = 1; rs[7] = 1; rs[8] = 3; rs[9] = 2; rs[14] = 1; rs[16] = 1; rs[19] = 2; rs[20] = 1; rs[22] = 3; rs[23] = 4;
-    rs[25] = 8; rs[29] = 0; rs[34] = 0; rs[38] = 0x3f800000u; rs[37] = 0x3f800000u; rs[60] = 0xffffffffu;
-    rs[136] = 1; rs[137] = 1; rs[141] = 1; rs[145] = 1; rs[146] = 2;
-    for (int i = 0; i < 8; i++) {
-        uint32_t *t = dev.tss[i];
-        t[1] = i == 0 ? 4 : 1; t[2] = 2; t[3] = 1; t[4] = i == 0 ? 2 : 1; t[5] = 2; t[6] = 1; t[11] = i;
-        t[12] = t[13] = t[14] = 1; t[16] = 1; t[17] = 1; t[18] = 1;
-    }
-    ident(dev.world); ident(dev.view); ident(dev.proj);
+/* the picture being drawn and the viewport in it */
+static WideView dev_view(void) {
+    return wide_view(dev.rt ? dev.rt->w : g_mode_w, dev.rt ? dev.rt->h : g_mode_h, dev.s.vp.x, dev.s.vp.y, dev.s.vp.w, dev.s.vp.h);
 }
-
-/* ---- vertex processing ---- */
-static GVert *vbuf;
-/* the frame's vertex/index queue (batched submission, see q_flush) */
-static GVert *qv; static int nqv, qvcap;
-static void q_reserve_v(int n) {
-    if (nqv + n > qvcap) { qvcap = (nqv + n) * 2 + 4096; qv = realloc(qv, (size_t)qvcap * sizeof(GVert)); }
-    vbuf = qv + nqv;
-}
-static float *wvp_cache; static float wvp[16];
-static void matmul(const float *a, const float *b, float *o) {   /* row-vector convention: o = a * b */
-    float r[16];
-    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++)
-        r[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j] + a[i * 4 + 3] * b[12 + j];
-    memcpy(o, r, 64);
-}
-static int fvf_stride(uint32_t fvf) {
-    int n = 0;
-    switch (fvf & 0xe) { case 2: n = 12; break; case 4: n = 16; break; case 6: n = 16; break; case 8: n = 20; break; case 0xa: n = 24; break; case 0xc: n = 28; break; case 0xe: n = 32; break; }
-    if (fvf & 0x10) n += 12;
-    if (fvf & 0x20) n += 4;   /* D3DFVF_RESERVED1 */
-    if (fvf & 0x40) n += 4;
-    if (fvf & 0x80) n += 4;
-    int nt = (fvf >> 8) & 0xf;
-    for (int i = 0; i < nt; i++) { int f = (fvf >> (16 + 2 * i)) & 3; n += f == 0 ? 8 : f == 1 ? 12 : f == 2 ? 16 : 4; }
-    return n;
-}
-static inline void col_unpack(uint32_t v, uint8_t *o) { o[0] = v >> 16; o[1] = v >> 8; o[2] = v; o[3] = v >> 24; }
-static float rsf(int i) { float f; memcpy(&f, &dev.rs[i], 4); return f; }
-
-static float fog_factor(float d) {
-    uint32_t mode = dev.rs[35] ? dev.rs[35] : dev.rs[140];
-    float st = rsf(36), en = rsf(37), de = rsf(38);
-    switch (mode) {
-    case 3: return en != st ? (en - d) / (en - st) : 1;   /* linear */
-    case 1: return expf(-d * de);
-    case 2: return expf(-(d * de) * (d * de));
-    }
-    return 1;
-}
-
-static void light_vertex(const float *p, const float *n, uint32_t vdiff, uint32_t vspec, int hasd, int hass, uint8_t *outd, uint8_t *outs) {
-    /* D3D7 fixed-function lighting, in world space (view-independent parts approximated) */
-    float wp[3], wn[3];
-    const float *W = dev.world;
-    for (int i = 0; i < 3; i++) wp[i] = p[0] * W[i] + p[1] * W[4 + i] + p[2] * W[8 + i] + W[12 + i];
-    for (int i = 0; i < 3; i++) wn[i] = n ? n[0] * W[i] + n[1] * W[4 + i] + n[2] * W[8 + i] : 0;
-    float l = sqrtf(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]); if (l > 0) for (int i = 0; i < 3; i++) wn[i] /= l;
-    float md[4], ma[4], me[4], ms[4];
-    float vd[4] = { (vdiff >> 16 & 255) / 255.f, (vdiff >> 8 & 255) / 255.f, (vdiff & 255) / 255.f, (vdiff >> 24) / 255.f };
-    float vs[4] = { (vspec >> 16 & 255) / 255.f, (vspec >> 8 & 255) / 255.f, (vspec & 255) / 255.f, (vspec >> 24) / 255.f };
-    int cv = dev.rs[141];
-#define SRC(dst, rsidx, mo) { uint32_t src_ = cv ? dev.rs[rsidx] : 0; const float *f_ = src_ == 1 && hasd ? vd : src_ == 2 && hass ? vs : dev.mat + mo; memcpy(dst, f_, 16); }
-    SRC(md, 145, 0) SRC(ma, 147, 4) SRC(ms, 146, 8) SRC(me, 148, 12)
-    uint32_t amb = dev.rs[139];
-    float A[3] = { (amb >> 16 & 255) / 255.f, (amb >> 8 & 255) / 255.f, (amb & 255) / 255.f };
-    float r[3], s[3] = { 0, 0, 0 };
-    for (int i = 0; i < 3; i++) r[i] = me[i] + ma[i] * A[i];
-    for (int k = 0; k < 16; k++) {
-        if (!dev.light[k].on) continue;
-        typeof(dev.light[0]) *L = &dev.light[k];
-        float ld[3], att = 1;
-        if (L->type == 3) { for (int i = 0; i < 3; i++) ld[i] = -L->dir[i]; }
-        else {
-            for (int i = 0; i < 3; i++) ld[i] = L->pos[i] - wp[i];
-            float dist = sqrtf(ld[0] * ld[0] + ld[1] * ld[1] + ld[2] * ld[2]);
-            if (L->range > 0 && dist > L->range) continue;
-            if (dist > 0) for (int i = 0; i < 3; i++) ld[i] /= dist;
-            float q = L->att0 + L->att1 * dist + L->att2 * dist * dist;
-            att = q > 0 ? 1 / q : 1;
-            if (L->type == 2) {
-                float sd = -(ld[0] * L->dir[0] + ld[1] * L->dir[1] + ld[2] * L->dir[2]);
-                float ct = cosf(L->theta / 2), cp = cosf(L->phi / 2);
-                if (sd <= cp) att = 0; else if (sd < ct) att *= powf((sd - cp) / (ct - cp), L->falloff > 0 ? L->falloff : 1);
-            }
-        }
-        float ll = sqrtf(ld[0] * ld[0] + ld[1] * ld[1] + ld[2] * ld[2]); if (ll > 0) for (int i = 0; i < 3; i++) ld[i] /= ll;
-        float nd = wn[0] * ld[0] + wn[1] * ld[1] + wn[2] * ld[2];
-        for (int i = 0; i < 3; i++) r[i] += att * (ma[i] * L->a[i] + (nd > 0 ? nd : 0) * md[i] * L->d[i]);
-        if (nd > 0 && dev.rs[29] && dev.mat[16] > 0) {
-            float h[3] = { ld[0], ld[1] + 1, ld[2] };   /* non-local viewer approximation */
-            float hl = sqrtf(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
-            float hd = hl > 0 ? (wn[0] * h[0] + wn[1] * h[1] + wn[2] * h[2]) / hl : 0;
-            if (hd > 0) { float p_ = powf(hd, dev.mat[16]); for (int i = 0; i < 3; i++) s[i] += att * p_ * ms[i] * L->s[i]; }
-        }
-    }
-    for (int i = 0; i < 3; i++) { float v = r[i]; outd[i] = v <= 0 ? 0 : v >= 1 ? 255 : (uint8_t)(v * 255); }
-    outd[3] = md[3] <= 0 ? 0 : md[3] >= 1 ? 255 : (uint8_t)(md[3] * 255);
-    for (int i = 0; i < 3; i++) { float v = s[i]; outs[i] = v <= 0 ? 0 : v >= 1 ? 255 : (uint8_t)(v * 255); }
-    outs[3] = hass ? vspec >> 24 : 255;
-}
-
-/* D3D clips z to [0, w], GL to [-w, w] (z' = 2z - w). Geometry exactly on D3D's near or far plane (2D
-   overlays at z = 0) would sit on GL's clip boundary and be dropped, so pull z very slightly inside. */
-#define ZIN 0.99999f
-/* widescreen: how much the game stretched the 4:3 layout (1 at 4:3 and in the 640x480 menus) */
-static float wide_k(void) {
-    float W = dev.rt ? dev.rt->w : g_mode_w, H = dev.rt ? dev.rt->h : g_mode_h;
-    return W * 3 > H * 4 ? (4.0f / 3.0f) / (W / H) : 1.0f;
-}
-static int wide_subvp(void) {
-    float W = dev.rt ? dev.rt->w : g_mode_w, H = dev.rt ? dev.rt->h : g_mode_h;
-    return dev.vp.w && (dev.vp.w != (uint32_t)W || dev.vp.h != (uint32_t)H || dev.vp.x || dev.vp.y);
-}
-/* the viewport with the game's stretch undone (sub-viewports: the checkpoint arrow, the menu car) */
-static void wide_vp(float *x, float *y, float *w, float *h) {
-    float W = dev.rt ? dev.rt->w : g_mode_w, H = dev.rt ? dev.rt->h : g_mode_h;
-    *x = dev.vp.x; *y = dev.vp.y; *w = dev.vp.w ? dev.vp.w : W; *h = dev.vp.h ? dev.vp.h : H;
-    float k = wide_k();
-    if (k != 1 && wide_subvp()) { *x = W / 2 + (*x - W / 2) * k; *w *= k; }
-}
-/* 2D quads into the centre 4:3 area; ones covering (nearly) the whole width (fades, backdrops) stay */
-static void wide_flat(int n) {
-    float k = wide_k();
-    if (k == 1 || wide_subvp()) return;   /* inside a sub-viewport the viewport itself is corrected */
-    int step = n % 4 == 0 ? 4 : n;
-    for (int q = 0; q < n; q += step) {
-        float a = 1e9f, b = -1e9f;
-        for (int i = q; i < q + step; i++) { float x = vbuf[i].w != 0 ? vbuf[i].x / vbuf[i].w : 0; if (x < a) a = x; if (x > b) b = x; }
-        if (b - a > 1.9f) continue;
-        for (int i = q; i < q + step; i++) vbuf[i].x *= k;
-    }
-}
-static int g_fvf_logged[64]; static uint32_t g_fvf_seen[64]; static int g_nfvf;
-static void process_(uint32_t fvf, uint32_t base, int stride, int first, int n);
-/* vertex processing is the renderer's work: counted with GL in the performance readout */
-static void process(uint32_t fvf, uint32_t base, int stride, int first, int n) {
-    uint64_t t0 = now_us();
-    process_(fvf, base, stride, first, n);
-    perf_gl_us += now_us() - t0;
-}
-static void process_(uint32_t fvf, uint32_t base, int stride, int first, int n) {
-    q_reserve_v(n);
-    {   int k; for (k = 0; k < g_nfvf && g_fvf_seen[k] != fvf; k++) {}
-        if (k == g_nfvf && g_nfvf < 64) { g_fvf_seen[g_nfvf++] = fvf; LOG("d3d: vertex format %x (stride %d)", fvf, stride); } }
-    int rhw = (fvf & 0xe) == 4;
-    int pos_n = (fvf & 0xe) == 2 ? 3 : rhw ? 4 : 3 + (((fvf & 0xe) - 4) / 2);
-    int off_n = pos_n * 4, off = off_n;
-    int hasn = fvf & 0x10; if (hasn) off += 12;
-    if (fvf & 0x20) off += 4;
-    int offd = -1, offs = -1;
-    if (fvf & 0x40) { offd = off; off += 4; }
-    if (fvf & 0x80) { offs = off; off += 4; }
-    int nt = (fvf >> 8) & 0xf, offt[8];
-    for (int i = 0; i < nt && i < 8; i++) { offt[i] = off; int f = (fvf >> (16 + 2 * i)) & 3; off += f == 0 ? 8 : f == 1 ? 12 : f == 2 ? 16 : 4; }
-    int tci0 = dev.tss[0][11] & 7, tci1 = dev.tss[1][11] & 7;
-    float W = dev.rt ? dev.rt->w : g_mode_w, H = dev.rt ? dev.rt->h : g_mode_h;
-    int lighting = !rhw && dev.rs[137];
-    float wv[16];
-    /* Widescreen. The game lays races out for 4:3 and stretches them to the screen width: its perspective
-       projections are always 4:3, its 2D HUD and HUD viewports are scaled by width/640. Undo the stretch:
-       - full-screen perspective draws (world, HUD models): horizontal scale from the real aspect,
-         keeping the vertical field of view (Hor+)
-       - 2D draws and sub-viewports: un-stretched into the centre 4:3 area (see wide_k / wide_vp)
-       so the HUD keeps its 4:3 layout in the middle and lines up with the 3D view (name tags). */
-    int flat = rhw;
-    if (!rhw) {
-        float pr[16]; memcpy(pr, dev.proj, 64);
-        int persp = pr[11] != 0 && pr[0] != pr[5];
-        if (!persp) flat = 1;
-        if (persp && fabsf(pr[0] * 4 - pr[5] * 3) < 1e-3f * fabsf(pr[5]) && !wide_subvp() && W * 3 != H * 4)
-            pr[0] = pr[5] * H / W;
-        /* a sub-viewport is un-stretched as a whole (wide_vp), so whatever is drawn in it stays 4:3 */
-        if (persp && wide_subvp() && W * 3 != H * 4) pr[0] = pr[5] * 0.75f;
-        matmul(dev.world, dev.view, wv); matmul(wv, pr, wvp);
-    }
-    int fogon = dev.rs[28];
-    int tablefog = fogon && dev.rs[35];
-    int vertfog = fogon && !dev.rs[35] && dev.rs[140];
-    for (int i = 0; i < n; i++) {
-        const uint8_t *v = GPTR(base + (uint32_t)(first + i) * stride);
-        const float *p = (const float *)v;
-        GVert *o = &vbuf[i];
-        float eyez = 0;
-        if (rhw) {
-            float rw = p[3]; float w = rw != 0 ? 1.0f / rw : 1.0f;
-            if (!(w > 0) || w > 1e30f) w = 1.0f;
-            float x = (p[0] / W) * 2 - 1, y = 1 - (p[1] / H) * 2, z = (p[2] * 2 - 1) * ZIN;
-            o->x = x * w; o->y = y * w; o->z = z * w; o->w = w;
-            eyez = w;
-        } else {
-            float x = p[0], y = p[1], z = p[2];
-            float cx = x * wvp[0] + y * wvp[4] + z * wvp[8] + wvp[12];
-            float cy = x * wvp[1] + y * wvp[5] + z * wvp[9] + wvp[13];
-            float cz = x * wvp[2] + y * wvp[6] + z * wvp[10] + wvp[14];
-            float cw = x * wvp[3] + y * wvp[7] + z * wvp[11] + wvp[15];
-            /* viewport: D3D maps clip x/y to the viewport rectangle */
-            float vpx, vpy, vx, vy; wide_vp(&vpx, &vpy, &vx, &vy);
-            float sx = vx / W, sy = vy / H, ox = (vpx + vx / 2) / W * 2 - 1, oy = 1 - (vpy + vy / 2) / H * 2;
-            o->x = cx * sx + ox * cw; o->y = cy * sy + oy * cw; o->z = (cz * 2 - cw) * ZIN; o->w = cw;
-            eyez = x * wv[2] + y * wv[6] + z * wv[10] + wv[14];
-        }
-        uint32_t dc = offd >= 0 ? *(const uint32_t *)(v + offd) : 0xffffffffu;
-        uint32_t sc = offs >= 0 ? *(const uint32_t *)(v + offs) : 0xff000000u;
-        if (lighting) light_vertex(p, hasn ? (const float *)(v + off_n) : NULL, dc, sc, offd >= 0, offs >= 0, o->c, o->s);
-        else { col_unpack(dc, o->c); col_unpack(sc, o->s); }
-        if (tablefog || vertfog) {
-            float d = eyez; if (d < 0) d = -d;
-            if (rhw && tablefog) d = dev.rs[35] == 3 ? (rsf(36) <= 1.0f && rsf(37) <= 1.0f ? p[2] : d) : d;
-            o->fog = fog_factor(d);
-        } else o->fog = fogon ? o->s[3] / 255.f : 1;
-        if (tci0 < nt) { const float *t = (const float *)(v + offt[tci0]); o->u0 = t[0]; o->v0 = t[1]; } else o->u0 = o->v0 = 0;
-        if (tci1 < nt) { const float *t = (const float *)(v + offt[tci1]); o->u1 = t[0]; o->v1 = t[1]; } else o->u1 = o->v1 = 0;
-    }
-    if (flat && g_frame == g_logframe && n % 4 == 0)
-        for (int q = 0; q < n; q += 4) {
-            float a = 1e9f, b = -1e9f, c0 = 1e9f, c1 = -1e9f;
-            for (int i = q; i < q + 4; i++) { float x = vbuf[i].x / vbuf[i].w, y = vbuf[i].y / vbuf[i].w; if (x < a) a = x; if (x > b) b = x; if (y < c0) c0 = y; if (y > c1) c1 = y; }
-            LOG("quad2d tex %08x px x %.1f..%.1f y %.1f..%.1f", dev.tex[0] ? dev.tex[0]->obj : 0, (a + 1) * W / 2, (b + 1) * W / 2, (1 - c1) * H / 2, (1 - c0) * H / 2);
-        }
-    if (flat) wide_flat(n);
-}
-
 static const GLenum BLEND[] = { GL_ONE, GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
     GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA_SATURATE, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA };
 static const GLenum CMP[] = { GL_ALWAYS, GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS };
 
 /* ---------------------------------------------------------------- batched submission
-   Draws are recorded (state + index range into one frame-wide vertex/index array) and submitted
+   Draws are recorded in the draw queue (drawqueue.h) and submitted
    together at the next sync point (present, clear, blit, readback, texture upload): one vertex and one
    index upload, consecutive draws with the same state merged into one call (strips and fans become
    triangle lists), and only the GL state that changes between draws is touched. Each texture-stage
    setup gets its own fragment shader with the setup compiled in (no per-pixel branching on it). */
-typedef struct {
-    Surf *rt;
-    int var;
-    GLuint tex[4], samp[4];
-    uint8_t zon, zwrite, blend, cull, scis, pad[3];
-    GLenum zfunc, bs, bd;
-    int32_t zbias;
-    int sc[4];
-    float dmn, dmx;
-    uint32_t tfactor, fogcol;
-    float aref;
-} DState;
-typedef struct { DState st; GLenum prim; uint32_t first, count; } DRec;
-static uint32_t *qi; static int nqi, qicap;
-static DRec *qr; static int nqr, qrcap;
-static int g_flushes;
+static DrawQueue queue;
 
 /* fragment shader variants */
 typedef struct { uint8_t key[40]; GLuint prog; GLint u_tf, u_fc, u_ar; uint32_t tf, fc; float ar; int set; } Variant;
@@ -1235,10 +971,10 @@ static GLuint sampler(GLenum mag, GLenum min, GLenum ws, GLenum wt) {
 }
 
 /* the state a draw needs, from the D3D device state */
-static void make_state(DState *st) {
+static void make_state(DrawState *st) {
     memset(st, 0, sizeof *st);
     Surf *rt = dev.rt;
-    uint32_t *rs = dev.rs;
+    uint32_t *rs = dev.s.rs;
     st->rt = rt;
     st->zon = rs[7] != 0; st->zfunc = st->zon ? CMP[rs[23] <= 8 ? rs[23] : 4] : GL_ALWAYS; st->zwrite = rs[14] != 0;
     if (rs[27]) {
@@ -1253,7 +989,7 @@ static void make_state(DState *st) {
     uint8_t key[40]; memset(key, 0, sizeof key);
     int ns = 0;
     for (int i = 0; i < 4; i++) {
-        uint32_t *t = dev.tss[i];
+        uint32_t *t = dev.s.tss[i];
         if (t[1] == 1) break;
         ns = i + 1;
         uint8_t *k = key + 7 * i;
@@ -1274,18 +1010,14 @@ static void make_state(DState *st) {
     st->var = variant(key);
     st->tfactor = rs[60]; st->fogcol = rs[34] & 0xffffff; st->aref = (rs[24] & 255) / 255.f;
     /* D3D viewports are applied in the vertex transform; a partial one is clipped with the scissor */
-    if (dev.vp.w && (dev.vp.w != (uint32_t)rt->w || dev.vp.h != (uint32_t)rt->h || dev.vp.x || dev.vp.y)) {
-        float vx, vy, vw, vh; wide_vp(&vx, &vy, &vw, &vh);
-        st->scis = 1;
-        st->sc[0] = (int)(vx * g_scale); st->sc[1] = (int)((rt->h - vy - vh) * g_scale);
-        st->sc[2] = (int)(vw * g_scale + 0.5f); st->sc[3] = (int)(vh * g_scale + 0.5f);
-    }
-    st->dmn = dev.vp.mx > dev.vp.mn ? dev.vp.mn : 0; st->dmx = dev.vp.mx > dev.vp.mn ? dev.vp.mx : 1;
+    WideView vw = dev_view();
+    if (vw.sub) { st->scis = 1; wide_scissor(&vw, g_scale, st->sc); }
+    st->dmn = dev.s.vp.mx > dev.s.vp.mn ? dev.s.vp.mn : 0; st->dmx = dev.s.vp.mx > dev.s.vp.mn ? dev.s.vp.mx : 1;
 }
 
 /* GL state cache: apply only what differs from the previous draw of this flush */
-static DState cur; static int cur_ok;
-static void apply(const DState *s) {
+static DrawState cur; static int cur_ok;
+static void apply(const DrawState *s) {
     int all = !cur_ok;
     if (all || s->rt != cur.rt) { glBindFramebuffer(GL_FRAMEBUFFER, s->rt->fbo); glViewport(0, 0, s->rt->tw, s->rt->th); }
     Variant *v = &var_tab[s->var];
@@ -1320,14 +1052,14 @@ static void apply(const DState *s) {
 }
 
 static void q_flush(void) {
-    if (!nqr) { nqv = nqi = 0; return; }
-    uint64_t t0 = now_us();
-    g_flushes++;
+    DrawQueue *q = &queue;
+    if (!q->nrun) { dq_clear(q); return; }
+    uint64_t t0 = real_us();
     glBindVertexArray(vao);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)nqv * sizeof(GVert), qv, GL_STREAM_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)q->nv * sizeof(GVert), q->v, GL_STREAM_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)nqi * 4, qi, GL_STREAM_DRAW);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)q->ni * 4, q->i, GL_STREAM_DRAW);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 4, GL_FLOAT, 0, sizeof(GVert), (void *)0);
     glEnableVertexAttribArray(1); glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof(GVert), (void *)offsetof(GVert, c));
     glEnableVertexAttribArray(2); glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, 1, sizeof(GVert), (void *)offsetof(GVert, s));
@@ -1336,88 +1068,64 @@ static void q_flush(void) {
     glEnableVertexAttribArray(5); glVertexAttribPointer(5, 1, GL_FLOAT, 0, sizeof(GVert), (void *)offsetof(GVert, fog));
     glColorMask(1, 1, 1, 1);
     cur_ok = 0;
-    for (int i = 0; i < nqr; i++) {
-        apply(&qr[i].st);
-        glDrawElements(qr[i].prim, qr[i].count, GL_UNSIGNED_INT, (void *)((size_t)qr[i].first * 4));
+    static const GLenum PRIM[] = { [RUN_TRIANGLES] = GL_TRIANGLES, [RUN_LINES] = GL_LINES, [RUN_POINTS] = GL_POINTS };
+    for (const DrawRun *r = q->run; r < q->run + q->nrun; r++) {
+        apply(&r->st);
+        glDrawElements(PRIM[r->prim], r->count, GL_UNSIGNED_INT, (void *)((size_t)r->first * 4));
     }
-    g_ndraws += nqr;
+    g_ndraws += q->nrun;
     /* leave neutral state for the other GL users (2D blits, the overlay): no samplers, unit 0 */
     for (int i = 0; i < 4; i++) glBindSampler(i, 0);
     glActiveTexture(GL_TEXTURE0);
     glDisable(GL_POLYGON_OFFSET_FILL); glDepthRangef(0, 1);
-    nqv = nqi = nqr = 0;
-    perf_gl_us += now_us() - t0;
+    dq_clear(q);
+    perf_gl_us += real_us() - t0;
 }
 
 /* C2_D3DLOG=frame: log every draw of that frame (and the transforms) */
-static void log_draw(const char *what, uint32_t type, int nv, int ni) {
-    if (g_logframe < 0) { const char *e = getenv("C2_D3DLOG"); g_logframe = e ? atoi(e) : 0; }
+static void log_draw(uint32_t type, uint32_t fvf, int nv, int ni, const GVert *v, int flat) {
+    if (g_logframe < 0) { const char *e = getenv("C2_D3DLOG"); g_logframe = e ? atoi(e) : INT32_MAX; }
     if (g_frame != g_logframe) return;
-    uint32_t *r = dev.rs;
-    LOG("draw %s type %u nv %d ni %d tex0 %08x(%dx%d ck%d) z%u zw%u zf%u blend%u %u/%u at%u/%u ref%u cull%u light%u fog%u ck%u op0 %u/%x/%x a %u/%x/%x op1 %u",
-        what, type, nv, ni, dev.tex[0] ? dev.tex[0]->obj : 0, dev.tex[0] ? dev.tex[0]->w : 0, dev.tex[0] ? dev.tex[0]->h : 0, dev.tex[0] ? dev.tex[0]->has_ck : 0,
+    uint32_t *r = dev.s.rs;
+    LOG("draw type %u nv %d ni %d tex0 %08x(%dx%d ck%d) z%u zw%u zf%u blend%u %u/%u at%u/%u ref%u cull%u light%u fog%u ck%u op0 %u/%x/%x a %u/%x/%x op1 %u",
+        type, nv, ni, dev.tex[0] ? dev.tex[0]->obj : 0, dev.tex[0] ? dev.tex[0]->w : 0, dev.tex[0] ? dev.tex[0]->h : 0, dev.tex[0] ? dev.tex[0]->has_ck : 0,
         r[7], r[14], r[23], r[27], r[19], r[20], r[15], r[25], r[24], r[22], r[137], r[28], r[41],
-        dev.tss[0][1], dev.tss[0][2], dev.tss[0][3], dev.tss[0][4], dev.tss[0][5], dev.tss[0][6], dev.tss[1][1]);
+        dev.s.tss[0][1], dev.s.tss[0][2], dev.s.tss[0][3], dev.s.tss[0][4], dev.s.tss[0][5], dev.s.tss[0][6], dev.s.tss[1][1]);
     if (dev.tex[0]) {
         Surf *t = dev.tex[0];
-        LOG("   tex fmt bits %u masks %x %x %x %x flags %x mip %p rt %d px0 %08x px(128,128) %08x", t->pf.bits, t->pf.r, t->pf.g, t->pf.b, t->pf.a, t->pf.flags,
-            (void *)t->mip, t->rt, px_get(GPTR(t->mem), t->bpp), px_get(GPTR(t->mem + 128 * t->pitch + 128 * t->bpp), t->bpp));
+        LOG("   tex fmt bits %u masks %x %x %x %x flags %x mip %p rt %d px0 %08x middle %08x", t->pf.bits, t->pf.r, t->pf.g, t->pf.b, t->pf.a, t->pf.flags,
+            (void *)t->mip, t->rt, px_get(GPTR(t->mem), t->bpp), px_get(GPTR(t->mem + t->h / 2 * t->pitch + t->w / 2 * t->bpp), t->bpp));
         static int dumped;
         if (!dumped++) {
             uint8_t *b = malloc((size_t)t->w * t->h * 4); to_rgba(t, 0, 0, t->w, t->h, b, 0);
             char p[1200]; snprintf(p, sizeof p, "%s/tex.ppm", g_save_dir);
-            FILE *f = fopen(p, "wb"); fprintf(f, "P6\n%d %d\n255\n", t->w, t->h);
-            for (int i = 0; i < t->w * t->h; i++) fwrite(b + i * 4, 1, 3, f);
-            fclose(f); free(b);
+            FILE *f = fopen(p, "wb");
+            if (f) { fprintf(f, "P6\n%d %d\n255\n", t->w, t->h); for (int i = 0; i < t->w * t->h; i++) fwrite(b + i * 4, 1, 3, f); fclose(f); }
+            free(b);
         }
     }
-    LOG("   proj %.3f %.3f  view row3 %.2f %.2f %.2f  world row3 %.2f %.2f %.2f  vp %u,%u %ux%u", dev.proj[0], dev.proj[5], dev.view[12], dev.view[13], dev.view[14],
-        dev.world[12], dev.world[13], dev.world[14], dev.vp.x, dev.vp.y, dev.vp.w, dev.vp.h);
-    if (nv > 0) LOG("   v0 clip %.2f %.2f %.2f %.2f col %02x%02x%02x%02x uv %.2f %.2f", vbuf[0].x, vbuf[0].y, vbuf[0].z, vbuf[0].w,
-        vbuf[0].c[0], vbuf[0].c[1], vbuf[0].c[2], vbuf[0].c[3], vbuf[0].u0, vbuf[0].v0);
+    LOG("   proj %.3f %.3f  view row3 %.2f %.2f %.2f  world row3 %.2f %.2f %.2f  vp %u,%u %ux%u", dev.s.proj[0], dev.s.proj[5], dev.s.view[12], dev.s.view[13], dev.s.view[14],
+        dev.s.world[12], dev.s.world[13], dev.s.world[14], dev.s.vp.x, dev.s.vp.y, dev.s.vp.w, dev.s.vp.h);
+    LOG("   fvf %x v0 clip %.2f %.2f %.2f %.2f col %02x%02x%02x%02x uv %.2f %.2f", fvf, v->x, v->y, v->z, v->w, v->c[0], v->c[1], v->c[2], v->c[3], v->u0, v->v0);
+    if (flat && nv % 4 == 0) for (int q = 0; q < nv; q += 4) {
+        float a = 1e9f, b = -1e9f, c0 = 1e9f, c1 = -1e9f;
+        for (int i = q; i < q + 4; i++) { float x = v[i].x / v[i].w, y = v[i].y / v[i].w; if (x < a) a = x; if (x > b) b = x; if (y < c0) c0 = y; if (y > c1) c1 = y; }
+        LOG("   quad2d px x %.1f..%.1f y %.1f..%.1f", (a + 1) * dev.rt->w / 2, (b + 1) * dev.rt->w / 2, (1 - c1) * dev.rt->h / 2, (1 - c0) * dev.rt->h / 2);
+    }
 }
-static const GLenum PRIM[] = { 0, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN };
-int d3d_racing(void) { return g_race_ms && plat_ticks() - g_race_ms < 400; }
-static void q_reserve_i(int n) { if (nqi + n > qicap) { qicap = (nqi + n) * 2 + 8192; qi = realloc(qi, (size_t)qicap * 4); } }
-/* record a draw of the nv vertices just processed (at vbuf); idx: guest u16 indices (minus lo) or 0 */
-static void draw(uint32_t type, int nv, uint32_t idx, int ni, int lo) {
+int d3d_racing(void) { return g_race_ms && game_ms() - g_race_ms < 400; }
+/* a whole draw: nv vertices at 'verts' (guest), in order or by ni 16-bit indices (guest) of which lo means the first */
+static void draw(uint32_t type, uint32_t fvf, uint32_t verts, int stride, int nv, uint32_t idx, int ni, int lo) {
     if (type < 1 || type > 6 || nv <= 0 || !dev.rt) return;
-    if (dev.rs[28]) g_fog_draws++;
-    log_draw("", type, nv, ni);
-    uint64_t t0 = now_us();
-    int vstart = (int)(vbuf - qv), fl = g_flushes;
-    DState st; make_state(&st);   /* may upload a texture, which flushes the queue */
-    if (fl != g_flushes) { memmove(qv + nqv, qv + vstart, (size_t)nv * sizeof(GVert)); vstart = nqv; }
-    uint32_t base = vstart;
-    nqv = vstart + nv;
-    int m = idx ? ni : nv;
-    const u16u *ix = idx ? (const u16u *)GPTR(idx) : NULL;
-#define SRC(i) (base + (ix ? (uint32_t)(ix[i] - lo) : (uint32_t)(i)))
-    GLenum prim = GL_TRIANGLES;
-    uint32_t first = nqi;
-    switch (type) {
-    case 4: q_reserve_i(m); for (int i = 0; i + 2 < m; i += 3) { qi[nqi++] = SRC(i); qi[nqi++] = SRC(i + 1); qi[nqi++] = SRC(i + 2); } break;
-    case 5: q_reserve_i(m * 3); for (int i = 0; i + 2 < m; i++) {   /* strip: odd triangles swap their first two (GL's order) */
-                if (i & 1) { qi[nqi++] = SRC(i + 1); qi[nqi++] = SRC(i); } else { qi[nqi++] = SRC(i); qi[nqi++] = SRC(i + 1); }
-                qi[nqi++] = SRC(i + 2); } break;
-    case 6: q_reserve_i(m * 3); for (int i = 1; i + 1 < m; i++) { qi[nqi++] = SRC(0); qi[nqi++] = SRC(i); qi[nqi++] = SRC(i + 1); } break;
-    case 1: prim = GL_POINTS; q_reserve_i(m); for (int i = 0; i < m; i++) qi[nqi++] = SRC(i); break;
-    case 2: prim = GL_LINES; q_reserve_i(m); for (int i = 0; i + 1 < m; i += 2) { qi[nqi++] = SRC(i); qi[nqi++] = SRC(i + 1); } break;
-    case 3: prim = GL_LINES; q_reserve_i(m * 2); for (int i = 0; i + 1 < m; i++) { qi[nqi++] = SRC(i); qi[nqi++] = SRC(i + 1); } break;
-    }
-#undef SRC
-    uint32_t cnt = nqi - first;
-    if (cnt) {
-        DRec *l = nqr ? &qr[nqr - 1] : NULL;
-        if (l && l->prim == prim && prim == GL_TRIANGLES && l->first + l->count == first && !memcmp(&l->st, &st, sizeof st)) l->count += cnt;
-        else {
-            if (nqr >= qrcap) { qrcap = qrcap * 2 + 256; qr = realloc(qr, (size_t)qrcap * sizeof(DRec)); }
-            qr[nqr].st = st; qr[nqr].prim = prim; qr[nqr].first = first; qr[nqr].count = cnt; nqr++;
-        }
-    }
+    g_fog_draws += dev.s.rs[28] != 0; g_solid_draws += dev.s.rs[7] && dev.s.rs[14];
+    uint64_t t0 = real_us();   /* vertex processing is the renderer's work: counted with GL in the readout */
+    DrawState st; make_state(&st);   /* first: it may upload a texture, which flushes the queue */
+    GVert *v = dq_draw(&queue, &st, type, nv, idx ? GPTR(idx) : NULL, ni, lo);
+    int flat = vertex_process(&dev.s, dev.rt->w, dev.rt->h, fvf, GPTR(verts), stride, nv, v);
     dev.rt->gpu_newer = 1;
     g_nrecorded++;
-    perf_gl_us += now_us() - t0;
+    perf_gl_us += real_us() - t0;
+    log_draw(type, fvf, nv, ni, v, flat);
 }
 /* indices relative to 'start'; returns the vertex range actually needed */
 static void idx_range(uint32_t idx, int ni, int *lo, int *hi) {
@@ -1428,30 +1136,26 @@ static void idx_range(uint32_t idx, int ni, int *lo, int *hi) {
 #define DEV_OK DD_OK
 static uint32_t dv_DrawPrimitive(CPU *c) {
     uint32_t type = ARG(1), fvf = ARG(2), v = ARG(3), n = ARG(4);
-    process(fvf, v, fvf_stride(fvf), 0, n);
-    draw(type, n, 0, 0, 0);
+    draw(type, fvf, v, fvf_stride(fvf), n, 0, 0, 0);
     return DEV_OK;
 }
 static uint32_t dv_DrawIndexedPrimitive(CPU *c) {
     uint32_t type = ARG(1), fvf = ARG(2), v = ARG(3), idx = ARG(5), ni = ARG(6);
     int lo, hi; idx_range(idx, ni, &lo, &hi);
-    process(fvf, v, fvf_stride(fvf), lo, hi - lo + 1);
-    draw(type, hi - lo + 1, idx, ni, lo);
+    draw(type, fvf, v + lo * fvf_stride(fvf), fvf_stride(fvf), hi - lo + 1, idx, ni, lo);
     return DEV_OK;
 }
 static uint32_t dv_DrawPrimitiveVB(CPU *c) {
     VB *b = (VB *)com_host(ARG(2));
     uint32_t type = ARG(1), start = ARG(3), n = ARG(4);
-    process(b->fvf, b->mem, b->stride, start, n);
-    draw(type, n, 0, 0, 0);
+    draw(type, b->fvf, b->mem + start * b->stride, b->stride, n, 0, 0, 0);
     return DEV_OK;
 }
 static uint32_t dv_DrawIndexedPrimitiveVB(CPU *c) {
     VB *b = (VB *)com_host(ARG(2));
     uint32_t type = ARG(1), start = ARG(3), idx = ARG(5), ni = ARG(6);
     int lo, hi; idx_range(idx, ni, &lo, &hi);
-    process(b->fvf, b->mem, b->stride, start + lo, hi - lo + 1);
-    draw(type, hi - lo + 1, idx, ni, lo);
+    draw(type, b->fvf, b->mem + (start + lo) * b->stride, b->stride, hi - lo + 1, idx, ni, lo);
     return DEV_OK;
 }
 /* strided: gather into a contiguous temporary */
@@ -1480,16 +1184,14 @@ static uint32_t gather_strided(uint32_t fvf, uint32_t sd, int first, int n, int 
 static uint32_t dv_DrawPrimitiveStrided(CPU *c) {
     int st; uint32_t fvf = ARG(2), n = ARG(4);
     uint32_t t = gather_strided(fvf, ARG(3), 0, n, &st);
-    process(fvf & ~0x20u, t, st, 0, n);
-    draw(ARG(1), n, 0, 0, 0);
+    draw(ARG(1), fvf & ~0x20u, t, st, n, 0, 0, 0);
     return DEV_OK;
 }
 static uint32_t dv_DrawIndexedPrimitiveStrided(CPU *c) {
     int st; uint32_t fvf = ARG(2), idx = ARG(5), ni = ARG(6);
     int lo, hi; idx_range(idx, ni, &lo, &hi);
     uint32_t t = gather_strided(fvf, ARG(3), lo, hi - lo + 1, &st);
-    process(fvf & ~0x20u, t, st, 0, hi - lo + 1);
-    draw(ARG(1), hi - lo + 1, idx, ni, lo);
+    draw(ARG(1), fvf & ~0x20u, t, st, hi - lo + 1, idx, ni, lo);
     return DEV_OK;
 }
 static uint32_t dv_Clear(CPU *c) {
@@ -1497,16 +1199,16 @@ static uint32_t dv_Clear(CPU *c) {
     float z = ARGF(5);
     if (!dev.rt) return DEV_OK;
     Surf *rt = dev.rt;
-    if (g_frame == g_logframe) LOG("Clear n=%u fl=%x col=%08x z=%f vp %u,%u %ux%u", n, fl, col, z, dev.vp.x, dev.vp.y, dev.vp.w, dev.vp.h);
+    if (g_frame == g_logframe) LOG("Clear n=%u fl=%x col=%08x z=%f vp %u,%u %ux%u", n, fl, col, z, dev.s.vp.x, dev.s.vp.y, dev.s.vp.w, dev.s.vp.h);
     bind_rt(rt);
     GLbitfield m = 0;
     if (fl & 1) { m |= GL_COLOR_BUFFER_BIT; glColorMask(1, 1, 1, 1); glClearColor((col >> 16 & 255) / 255.f, (col >> 8 & 255) / 255.f, (col & 255) / 255.f, 1); }
     if (fl & 2) { m |= GL_DEPTH_BUFFER_BIT; glDepthMask(GL_TRUE); glClearDepthf(z); }
     if (fl & 4) { m |= GL_STENCIL_BUFFER_BIT; glStencilMask(0xff); glClearStencil(ARG(6)); }
     if (!n || !rects) {
-        float fx, fy, fw, fh; wide_vp(&fx, &fy, &fw, &fh);
-        int x = (int)fx, y = (int)fy, w = (int)(fw + 0.5f), h = (int)(fh + 0.5f);
-        glEnable(GL_SCISSOR_TEST); glScissor(x * g_scale, (rt->h - y - h) * g_scale, w * g_scale, h * g_scale);
+        WideView v = dev_view();
+        int sc[4]; wide_scissor(&v, g_scale, sc);   /* exactly the area draws are clipped to */
+        glEnable(GL_SCISSOR_TEST); glScissor(sc[0], sc[1], sc[2], sc[3]);
         glClear(m);
     } else for (uint32_t i = 0; i < n; i++) {
         uint32_t r = rects + 16 * i;
@@ -1520,45 +1222,45 @@ static uint32_t dv_Clear(CPU *c) {
 }
 static uint32_t dv_SetRenderState(CPU *c) {
     uint32_t s = ARG(1);
-    if (s < 256) dev.rs[s] = ARG(2);
+    if (s < 256) dev.s.rs[s] = ARG(2);
     return DEV_OK;
 }
-static uint32_t dv_GetRenderState(CPU *c) { uint32_t s = ARG(1); gw32(ARG(2), s < 256 ? dev.rs[s] : 0); return DEV_OK; }
+static uint32_t dv_GetRenderState(CPU *c) { uint32_t s = ARG(1); gw32(ARG(2), s < 256 ? dev.s.rs[s] : 0); return DEV_OK; }
 static uint32_t dv_SetTextureStageState(CPU *c) {
     uint32_t st = ARG(1), t = ARG(2);
-    if (st < 8 && t < 32) dev.tss[st][t] = ARG(3);
-    if (st < 8 && t == 12) dev.tss[st][13] = dev.tss[st][14] = ARG(3);
+    if (st < 8 && t < 32) dev.s.tss[st][t] = ARG(3);
+    if (st < 8 && t == 12) dev.s.tss[st][13] = dev.s.tss[st][14] = ARG(3);
     return DEV_OK;
 }
-static uint32_t dv_GetTextureStageState(CPU *c) { uint32_t st = ARG(1), t = ARG(2); gw32(ARG(3), st < 8 && t < 32 ? dev.tss[st][t] : 0); return DEV_OK; }
+static uint32_t dv_GetTextureStageState(CPU *c) { uint32_t st = ARG(1), t = ARG(2); gw32(ARG(3), st < 8 && t < 32 ? dev.s.tss[st][t] : 0); return DEV_OK; }
 static uint32_t dv_SetTexture(CPU *c) { if (ARG(1) < 8) dev.tex[ARG(1)] = surf_of(ARG(2)); return DEV_OK; }
 static uint32_t dv_GetTexture(CPU *c) { Surf *s = ARG(1) < 8 ? dev.tex[ARG(1)] : NULL; if (s) s->refs++; gw32(ARG(2), s ? s->obj : 0); return DEV_OK; }
-static float *xf(uint32_t t) { return t == 1 ? dev.world : t == 2 ? dev.view : t == 3 ? dev.proj : t == 0x100 ? dev.world : NULL; }
+static float *xf(uint32_t t) { return t == 1 ? dev.s.world : t == 2 ? dev.s.view : t == 3 ? dev.s.proj : t == 0x100 ? dev.s.world : NULL; }
 static uint32_t dv_SetTransform(CPU *c) {
     float *m = xf(ARG(1)); if (m) memcpy(m, GPTR(ARG(2)), 64);
     if (g_frame == g_logframe && m && ARG(1) != 3) LOG("SetTransform %u: %.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f", ARG(1),
         m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
     return DEV_OK;
 }
-static uint32_t dv_GetTransform(CPU *c) { float *m = xf(ARG(1)); if (m) memcpy(GPTR(ARG(2)), m, 64); else ident((float *)GPTR(ARG(2))); return DEV_OK; }
-static uint32_t dv_MultiplyTransform(CPU *c) { float *m = xf(ARG(1)); if (m) matmul((float *)GPTR(ARG(2)), m, m); return DEV_OK; }
+static uint32_t dv_GetTransform(CPU *c) { float *m = xf(ARG(1)); if (m) memcpy(GPTR(ARG(2)), m, 64); else mat_identity((float *)GPTR(ARG(2))); return DEV_OK; }
+static uint32_t dv_MultiplyTransform(CPU *c) { float *m = xf(ARG(1)); if (m) mat_mul((float *)GPTR(ARG(2)), m, m); return DEV_OK; }
 static uint32_t dv_SetViewport(CPU *c) {
     uint32_t v = ARG(1);
     if (g_frame == g_logframe) LOG("SetViewport %u,%u %ux%u z %f-%f", gr32(v), gr32(v + 4), gr32(v + 8), gr32(v + 12), grf(v + 16), grf(v + 20));
-    dev.vp.x = gr32(v); dev.vp.y = gr32(v + 4); dev.vp.w = gr32(v + 8); dev.vp.h = gr32(v + 12); dev.vp.mn = grf(v + 16); dev.vp.mx = grf(v + 20);
+    dev.s.vp.x = gr32(v); dev.s.vp.y = gr32(v + 4); dev.s.vp.w = gr32(v + 8); dev.s.vp.h = gr32(v + 12); dev.s.vp.mn = grf(v + 16); dev.s.vp.mx = grf(v + 20);
     return DEV_OK;
 }
 static uint32_t dv_GetViewport(CPU *c) {
     uint32_t v = ARG(1);
-    gw32(v, dev.vp.x); gw32(v + 4, dev.vp.y); gw32(v + 8, dev.vp.w); gw32(v + 12, dev.vp.h); gwf(v + 16, dev.vp.mn); gwf(v + 20, dev.vp.mx);
+    gw32(v, dev.s.vp.x); gw32(v + 4, dev.s.vp.y); gw32(v + 8, dev.s.vp.w); gw32(v + 12, dev.s.vp.h); gwf(v + 16, dev.s.vp.mn); gwf(v + 20, dev.s.vp.mx);
     return DEV_OK;
 }
-static uint32_t dv_SetMaterial(CPU *c) { memcpy(dev.mat, GPTR(ARG(1)), 68); return DEV_OK; }
-static uint32_t dv_GetMaterial(CPU *c) { memcpy(GPTR(ARG(1)), dev.mat, 68); return DEV_OK; }
+static uint32_t dv_SetMaterial(CPU *c) { memcpy(dev.s.mat, GPTR(ARG(1)), 68); return DEV_OK; }
+static uint32_t dv_GetMaterial(CPU *c) { memcpy(GPTR(ARG(1)), dev.s.mat, 68); return DEV_OK; }
 static uint32_t dv_SetLight(CPU *c) {
     uint32_t i = ARG(1), p = ARG(2);
     if (i >= 16) return DEV_OK;
-    typeof(dev.light[0]) *L = &dev.light[i];
+    typeof(dev.s.light[0]) *L = &dev.s.light[i];
     L->type = gr32(p);
     for (int k = 0; k < 4; k++) { L->d[k] = grf(p + 4 + 4 * k); L->s[k] = grf(p + 20 + 4 * k); L->a[k] = grf(p + 36 + 4 * k); }
     for (int k = 0; k < 3; k++) { L->pos[k] = grf(p + 52 + 4 * k); L->dir[k] = grf(p + 64 + 4 * k); }
@@ -1567,8 +1269,8 @@ static uint32_t dv_SetLight(CPU *c) {
     L->theta = grf(p + 96); L->phi = grf(p + 100);
     return DEV_OK;
 }
-static uint32_t dv_LightEnable(CPU *c) { if (ARG(1) < 16) dev.light[ARG(1)].on = ARG(2) != 0; return DEV_OK; }
-static uint32_t dv_GetLightEnable(CPU *c) { gw32(ARG(2), ARG(1) < 16 ? dev.light[ARG(1)].on : 0); return DEV_OK; }
+static uint32_t dv_LightEnable(CPU *c) { if (ARG(1) < 16) dev.s.light[ARG(1)].on = ARG(2) != 0; return DEV_OK; }
+static uint32_t dv_GetLightEnable(CPU *c) { gw32(ARG(2), ARG(1) < 16 ? dev.s.light[ARG(1)].on : 0); return DEV_OK; }
 static uint32_t dv_BeginScene(CPU *c) { dev.in_scene = 1; return DEV_OK; }
 static uint32_t dv_EndScene(CPU *c) { dev.in_scene = 0; return DEV_OK; }
 static uint32_t dv_GetCaps(CPU *c) { devdesc_write(ARG(1), 1); memcpy(GPTR(ARG(1) + 196), IID_HAL, 16); return DEV_OK; }
@@ -1582,13 +1284,13 @@ static uint32_t dv_EnumTextureFormats(CPU *c) {
 static uint32_t dv_GetDirect3D(CPU *c) { gw32(ARG(1), g_d3d_obj); return DEV_OK; }
 static uint32_t dv_SetRenderTarget(CPU *c) {
     Surf *s = surf_of(ARG(1));
-    if (s) { if (!s->rt) { s->rt = 1; surf_alloc_gl_rt(s); } dev.rt = s; dev.vp.w = s->w; dev.vp.h = s->h; dev.vp.x = dev.vp.y = 0; }
+    if (s) { if (!s->rt) { s->rt = 1; surf_alloc_gl_rt(s); } dev.rt = s; dev.s.vp.w = s->w; dev.s.vp.h = s->h; dev.s.vp.x = dev.s.vp.y = 0; }
     return DEV_OK;
 }
 static uint32_t dv_GetRenderTarget(CPU *c) { if (dev.rt) dev.rt->refs++; gw32(ARG(1), dev.rt ? dev.rt->obj : 0); return DEV_OK; }
 static uint32_t dv_ValidateDevice(CPU *c) { gw32(ARG(1), 1); return DEV_OK; }
 static uint32_t dv_Release(CPU *c) { return 0; }
-static uint32_t dv_PreLoad(CPU *c) { Surf *s = surf_of(ARG(1)); if (s) surf_texture(s, dev.rs[41]); return DEV_OK; }
+static uint32_t dv_PreLoad(CPU *c) { Surf *s = surf_of(ARG(1)); if (s) surf_texture(s, dev.s.rs[41]); return DEV_OK; }
 static uint32_t dv_Load(CPU *c) {
     Surf *d = surf_of(ARG(1)), *s = surf_of(ARG(3));
     if (!d || !s) return DDERR_INVALIDPARAMS;
@@ -1607,8 +1309,8 @@ static uint32_t d3d_CreateDevice(CPU *c) {
     Surf *rt = surf_of(ARG(2));
     if (!rt) return DDERR_INVALIDPARAMS;
     if (!rt->rt) { rt->rt = 1; surf_alloc_gl_rt(rt); }
-    dev_defaults();
-    dev.rt = rt; dev.vp.w = rt->w; dev.vp.h = rt->h; dev.vp.mx = 1;
+    memset(&dev, 0, sizeof dev); d3d_defaults(&dev.s);
+    dev.rt = rt; dev.s.vp.w = rt->w; dev.s.vp.h = rt->h; dev.s.vp.mx = 1;
     if (!g_dev_obj) g_dev_obj = com_new(vt_dev7, 0, &dev);
     gw32(ARG(3), g_dev_obj);
     LOG("CreateDevice on %08x (%dx%d)", rt->obj, rt->w, rt->h);
@@ -1642,10 +1344,11 @@ static uint32_t vb_ProcessVertices(CPU *c) {
     VB *d = VBH(), *s = (VB *)com_host(ARG(4));
     uint32_t di = ARG(2), n = ARG(3), si = ARG(5);
     if ((d->fvf & 0xe) != 4) return DDERR_INVALIDPARAMS;
-    process(s->fvf, s->mem, s->stride, si, n);
-    float W = dev.rt ? dev.rt->w : g_mode_w, H = dev.rt ? dev.rt->h : g_mode_h;
+    int W = dev.rt ? dev.rt->w : g_mode_w, H = dev.rt ? dev.rt->h : g_mode_h;
+    GVert *v = malloc((n + 1) * sizeof *v);
+    vertex_process(&dev.s, W, H, s->fvf, GPTR(s->mem + si * s->stride), s->stride, n, v);
     for (uint32_t i = 0; i < n; i++) {
-        GVert *g = &vbuf[i];
+        GVert *g = &v[i];
         uint8_t *o = GPTR(d->mem + (di + i) * d->stride);
         float w = g->w != 0 ? g->w : 1;
         float *p = (float *)o;
@@ -1656,6 +1359,7 @@ static uint32_t vb_ProcessVertices(CPU *c) {
         if ((d->fvf >> 8) & 0xf) { memcpy(o + k, &g->u0, 8); k += 8; }
         if (((d->fvf >> 8) & 0xf) > 1) { memcpy(o + k, &g->u1, 8); k += 8; }
     }
+    free(v);
     return DD_OK;
 }
 

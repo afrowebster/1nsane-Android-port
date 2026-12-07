@@ -16,7 +16,7 @@ The input can also be a folder with the installed game (the one containing Game.
 import argparse, concurrent.futures, glob, hashlib, io, os, platform, runpy, shutil, subprocess, sys, tarfile
 import threading, time, urllib.request, zipfile
 
-VERSION = '1.0.0'
+VERSION = '1.5.0'
 ZIG_VERSION = '0.15.2'
 ZIG_SHA256 = {   # https://ziglang.org/download/index.json
     'x86_64-linux': '02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239',
@@ -398,6 +398,7 @@ class Builder:
             z.add('assets/game/' + rel, data, compress=not store)
             manifest.append(rel)
             stamp.update(('%s %d\n' % (rel, len(data))).encode())
+            stamp.update(data)
             if i % 50 == 0:
                 self.progress(0.88 + 0.08 * i / len(assets), 'packing game files')
         z.add('assets/game/manifest.txt', ('\n'.join(manifest) + '\n').encode())

@@ -63,9 +63,9 @@ uint32_t win32_resolve(const char *dll, const char *name);
 int host_path(const char *winpath, char *out, size_t outsz, int for_create);
 
 /* platform */
+#include "../platform/clock.h"
 void plat_init(void);
 void plat_pump_events(void);
-uint32_t plat_ticks(void);
 void plat_sleep(uint32_t ms);
 
 /* settings (platform/settings.c) */

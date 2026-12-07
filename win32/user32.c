@@ -48,7 +48,7 @@ static int mouse_x, mouse_y;
 void user32_post(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     pthread_mutex_lock(&qmx);
     int n = (qt + 1) % QN;
-    if (n != qh) { q[qt] = (Msg){hwnd, msg, wp, lp, plat_ticks(), mouse_x, mouse_y}; qt = n; }
+    if (n != qh) { q[qt] = (Msg){hwnd, msg, wp, lp, game_ms(), mouse_x, mouse_y}; qt = n; }
     pthread_mutex_unlock(&qmx);
 }
 static int q_pop(Msg *m, int remove, uint32_t lo, uint32_t hi) {
@@ -74,25 +74,6 @@ uint32_t user32_send(CPU *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t 
     return rt_invoke(c, w->proc, 4, hwnd, msg, wp, lp);
 }
 
-/* keyboard: translate to WM_KEYDOWN/UP + WM_CHAR */
-int g_vk_state[256];   /* virtual keys held (GetKeyboardState / GetAsyncKeyState) */
-int g_vk_tapped[256];  /* pressed since the game last looked (a quick tap must not be missed) */
-void user32_key_event(int vk, int down) {
-    uint32_t h = main_hwnd;
-    int *state = g_vk_state;
-    if (down) g_vk_tapped[vk & 0xff] = 1;
-    if (!h) { state[vk & 0xff] = down; return; }
-    uint32_t lp = 1 | ((uint32_t)(vk & 0xff) << 16);
-    if (down) {
-        if (state[vk & 0xff]) lp |= 1u << 30;
-        state[vk & 0xff] = 1;
-        user32_post(h, vk == 0x12 ? WM_SYSKEYDOWN : WM_KEYDOWN, vk, lp);
-    } else {
-        state[vk & 0xff] = 0;
-        user32_post(h, vk == 0x12 ? WM_SYSKEYUP : WM_KEYUP, vk, lp | 0xC0000000u);
-    }
-}
-void user32_char_event(int ch) { if (main_hwnd) user32_post(main_hwnd, WM_CHAR, ch, 1); }
 void user32_mouse_event(int x, int y, int buttons, int what) {
     mouse_x = x; mouse_y = y;
     if (!main_hwnd) return;
@@ -111,7 +92,7 @@ void user32_quit_request(void) { if (main_hwnd) user32_post(main_hwnd, WM_CLOSE,
 typedef struct { int used; uint32_t hwnd, id, period, next, proc; } Timer;
 static Timer timers[16];
 static void run_timers(void) {
-    uint32_t now = plat_ticks();
+    uint32_t now = game_ms();
     for (int i = 0; i < 16; i++) if (timers[i].used && (int32_t)(now - timers[i].next) >= 0) {
         timers[i].next = now + timers[i].period;
         /* don't flood: only one pending WM_TIMER per timer */
@@ -127,7 +108,7 @@ API(SetTimer) {
     uint32_t hwnd = ARG(0), id = ARG(1), ms = ARG(2), proc = ARG(3);
     for (int i = 0; i < 16; i++) if (timers[i].used && timers[i].hwnd == hwnd && timers[i].id == id) timers[i].used = 0;
     for (int i = 0; i < 16; i++) if (!timers[i].used) {
-        timers[i] = (Timer){1, hwnd, id ? id : (uint32_t)(i + 1), ms ? ms : 1, plat_ticks() + ms, proc};
+        timers[i] = (Timer){1, hwnd, id ? id : (uint32_t)(i + 1), ms ? ms : 1, game_ms() + ms, proc};
         LOG("SetTimer(hwnd=%x id=%u %ums)", hwnd, id, ms);
         return timers[i].id;
     }
@@ -147,7 +128,7 @@ API(PeekMessageA) {
     Msg m;
     if (q_pop(&m, rm & 1, lo, hi)) { write_msg(pm, &m); return 1; }
     if (quit_posted) {
-        m = (Msg){0, WM_QUIT, quit_code, 0, plat_ticks(), 0, 0};
+        m = (Msg){0, WM_QUIT, quit_code, 0, game_ms(), 0, 0};
         if (rm & 1) quit_posted = 0;
         write_msg(pm, &m); return 1;
     }
@@ -160,7 +141,7 @@ API(GetMessageA) {
         run_timers();
         Msg m;
         if (q_pop(&m, 1, lo, hi)) { write_msg(pm, &m); return m.msg != WM_QUIT; }
-        if (quit_posted) { quit_posted = 0; m = (Msg){0, WM_QUIT, quit_code, 0, plat_ticks(), 0, 0}; write_msg(pm, &m); return 0; }
+        if (quit_posted) { quit_posted = 0; m = (Msg){0, WM_QUIT, quit_code, 0, game_ms(), 0, 0}; write_msg(pm, &m); return 0; }
         plat_sleep(2);
     }
 }
@@ -188,7 +169,7 @@ API(TranslateMessage) {
 API(DispatchMessageA) {
     uint32_t pm = ARG(0);
     uint32_t hwnd = gr32(pm), msg = gr32(pm + 4), wp = gr32(pm + 8), lp = gr32(pm + 12);
-    if (msg == WM_TIMER && lp) return rt_invoke(c, lp, 4, hwnd, msg, wp, plat_ticks());
+    if (msg == WM_TIMER && lp) return rt_invoke(c, lp, 4, hwnd, msg, wp, game_ms());
     Wnd *w = w_get(hwnd);
     if (!w) w = w_get(main_hwnd), hwnd = main_hwnd;
     if (!w || !w->proc) return 0;

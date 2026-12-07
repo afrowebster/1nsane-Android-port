@@ -32,8 +32,8 @@ endif()
 file(GLOB WIN32_SRC ${ROOT}/win32/*.c)
 set(RT_SRC
     ${ROOT}/runtime/rt.c ${ROOT}/runtime/heap.c ${WIN32_SRC}
-    ${ROOT}/platform/plat_sdl.c ${ROOT}/platform/settings.c ${ROOT}/platform/touch.c ${ROOT}/platform/audio.c
-    ${ROOT}/platform/main_android.c)
+    ${ROOT}/platform/plat_sdl.c ${ROOT}/platform/settings.c ${ROOT}/platform/touch.c ${ROOT}/platform/fingers.c ${ROOT}/platform/clock.c ${ROOT}/platform/audio.c
+    ${ROOT}/platform/install.c ${ROOT}/platform/main_android.c)
 
 add_library(main SHARED ${RT_SRC})
 target_compile_definitions(main PRIVATE C2_DYNGAME)

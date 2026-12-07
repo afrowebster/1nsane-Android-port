@@ -154,7 +154,7 @@ static uint32_t dsb_GetCurrentPosition(CPU *c) {
     lead -= lead % (b->ch * (b->bits / 8) ? b->ch * (b->bits / 8) : 1);
     if (ARG(1)) gw32(ARG(1), p);
     if (ARG(2)) gw32(ARG(2), b->size ? (p + lead) % b->size : 0);
-    if (getenv("C2_TRACE_DS") && b->size > 50000) LOG("GetCurrentPosition buf %08x size %u play %u t=%u", b->obj, b->size, p, plat_ticks());
+    if (getenv("C2_TRACE_DS") && b->size > 50000) LOG("GetCurrentPosition buf %08x size %u play %u t=%u", b->obj, b->size, p, game_ms());
     return DS_OK;
 }
 static uint32_t dsb_GetFormat(CPU *c) {

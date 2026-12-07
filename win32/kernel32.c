@@ -494,7 +494,7 @@ API(RaiseException) { rt_fatal("RaiseException(code=%08x, flags=%x, nargs=%u)", 
 API(RtlUnwind) { rt_fatal("RtlUnwind called"); }
 
 /* ---------------- time ---------------- */
-API(GetTickCount) { return plat_ticks(); }
+API(GetTickCount) { return game_ms(); }
 static void fill_systime(uint32_t p, struct tm *t, int ms) {
     gw16(p, t->tm_year + 1900); gw16(p + 2, t->tm_mon + 1); gw16(p + 4, t->tm_wday);
     gw16(p + 6, t->tm_mday); gw16(p + 8, t->tm_hour); gw16(p + 10, t->tm_min);

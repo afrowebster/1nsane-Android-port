@@ -6,6 +6,8 @@
 #include <strings.h>
 #include <unistd.h>
 #include "win32.h"
+#include "keys.h"
+#include "widescreen.h"
 #include "../platform/plat.h"
 
 static uint32_t ret0(CPU *c) { return 0; }
@@ -30,10 +32,8 @@ static void reg_set_dword(const char *key, const char *name, uint32_t v) {
     if (!r) return;
     free(r->data); r->type = 4; r->len = 4; r->data = malloc(4); memcpy(r->data, &v, 4);
 }
-/* Widescreen: the game renders races at whatever resolution the registry names (menus are always
-   640x480), with a Hor+ view and the HUD anchored to the edges. Its resolution is always set to the
-   screen's aspect ratio (the height the player chose is kept); ddraw only offers such modes. */
-int ddraw_wide_width(int h);
+/* The game renders races at the resolution the registry names (menus are always 640x480). It is always set
+   to the screen's aspect ratio, keeping the height the player chose; ddraw only offers such modes. */
 static void reg_load(void) {
     if (reg_loaded) return;
     reg_load_file();
@@ -41,10 +41,10 @@ static void reg_load(void) {
     uint32_t h = 480;
     for (int i = 0; i < nregs; i++)
         if (!strcasecmp(regs[i].key, k) && !strcasecmp(regs[i].name, "RenderHeight") && regs[i].len == 4) memcpy(&h, regs[i].data, 4);
-    if (h != 480 && h != 600 && h != 720 && h != 768 && h != 960) h = 480;
-    reg_set_dword(k, "RenderWidth", ddraw_wide_width(h));
-    reg_set_dword(k, "RenderHeight", h);
-    LOG("display: races at %dx%u", ddraw_wide_width(h), h);
+    int rw, rh; wide_race_mode(plat_screen_aspect(), (int)h, &rw, &rh);
+    reg_set_dword(k, "RenderWidth", rw);
+    reg_set_dword(k, "RenderHeight", rh);
+    LOG("display: races at %dx%d", rw, rh);
 }
 static void reg_load_file(void) {
     reg_loaded = 1;
@@ -176,51 +176,16 @@ static uint32_t api_HeapSize(CPU *c) { return gmsize(ARG(2)); }
 static uint32_t api_GetUserNameA(CPU *c) { gstrcpy(ARG(0), "Player", gr32(ARG(1))); gw32(ARG(1), 7); return 1; }
 
 /* ================= user32 keyboard ================= */
-extern int g_vk_state[256], g_vk_tapped[256];
-/* a key tapped and released between two polls still reads as down once */
 static uint32_t api_GetKeyboardState(CPU *c) {
-    for (int i = 0; i < 256; i++) { gw8(ARG(0) + i, g_vk_state[i] || g_vk_tapped[i] ? 0x80 : 0); g_vk_tapped[i] = 0; }
+    for (int i = 0; i < 256; i++) gw8(ARG(0) + i, keys_vk_state(i) ? 0x80 : 0);
     return 1;
 }
-static uint32_t api_GetAsyncKeyState(CPU *c) {
-    int k = ARG(0) & 0xff, r = g_vk_state[k] || g_vk_tapped[k] ? 0x8000 : 0;
-    if (g_vk_tapped[k]) r |= 1;
-    g_vk_tapped[k] = 0;
-    return r;
-}
+static uint32_t api_GetAsyncKeyState(CPU *c) { return keys_vk_state(ARG(0)); }
 static uint32_t api_GetKeyboardLayout(CPU *c) { return 0x04090409u; }
-/* scan code <-> virtual key (US layout, the subset the game's key names need) */
-static const struct { uint8_t sc, vk; const char *name; } keymap[] = {
-    {1, 0x1B, "Esc"}, {2, '1', "1"}, {3, '2', "2"}, {4, '3', "3"}, {5, '4', "4"}, {6, '5', "5"}, {7, '6', "6"}, {8, '7', "7"},
-    {9, '8', "8"}, {10, '9', "9"}, {11, '0', "0"}, {12, 0xBD, "-"}, {13, 0xBB, "="}, {14, 0x08, "Backspace"}, {15, 0x09, "Tab"},
-    {16, 'Q', "Q"}, {17, 'W', "W"}, {18, 'E', "E"}, {19, 'R', "R"}, {20, 'T', "T"}, {21, 'Y', "Y"}, {22, 'U', "U"}, {23, 'I', "I"},
-    {24, 'O', "O"}, {25, 'P', "P"}, {26, 0xDB, "["}, {27, 0xDD, "]"}, {28, 0x0D, "Enter"}, {29, 0x11, "Ctrl"}, {30, 'A', "A"},
-    {31, 'S', "S"}, {32, 'D', "D"}, {33, 'F', "F"}, {34, 'G', "G"}, {35, 'H', "H"}, {36, 'J', "J"}, {37, 'K', "K"}, {38, 'L', "L"},
-    {39, 0xBA, ";"}, {40, 0xDE, "'"}, {41, 0xC0, "`"}, {42, 0x10, "Shift"}, {43, 0xDC, "\\"}, {44, 'Z', "Z"}, {45, 'X', "X"},
-    {46, 'C', "C"}, {47, 'V', "V"}, {48, 'B', "B"}, {49, 'N', "N"}, {50, 'M', "M"}, {51, 0xBC, ","}, {52, 0xBE, "."},
-    {53, 0xBF, "/"}, {54, 0x10, "Right Shift"}, {55, 0x6A, "Num *"}, {56, 0x12, "Alt"}, {57, 0x20, "Space"}, {58, 0x14, "Caps Lock"},
-    {59, 0x70, "F1"}, {60, 0x71, "F2"}, {61, 0x72, "F3"}, {62, 0x73, "F4"}, {63, 0x74, "F5"}, {64, 0x75, "F6"}, {65, 0x76, "F7"},
-    {66, 0x77, "F8"}, {67, 0x78, "F9"}, {68, 0x79, "F10"}, {71, 0x67, "Num 7"}, {72, 0x68, "Num 8"}, {73, 0x69, "Num 9"},
-    {74, 0x6D, "Num -"}, {75, 0x64, "Num 4"}, {76, 0x65, "Num 5"}, {77, 0x66, "Num 6"}, {78, 0x6B, "Num +"}, {79, 0x61, "Num 1"},
-    {80, 0x62, "Num 2"}, {81, 0x63, "Num 3"}, {82, 0x60, "Num 0"}, {83, 0x6E, "Num Del"}, {87, 0x7A, "F11"}, {88, 0x7B, "F12"},
-};
-static const struct { uint8_t sc, vk; const char *name; } keymap_ext[] = {   /* extended (E0) keys */
-    {28, 0x0D, "Num Enter"}, {29, 0x11, "Right Ctrl"}, {53, 0x6F, "Num /"}, {56, 0x12, "Right Alt"}, {71, 0x24, "Home"},
-    {72, 0x26, "Up"}, {73, 0x21, "Page Up"}, {75, 0x25, "Left"}, {77, 0x27, "Right"}, {79, 0x23, "End"}, {80, 0x28, "Down"},
-    {81, 0x22, "Page Down"}, {82, 0x2D, "Insert"}, {83, 0x2E, "Delete"},
-};
-#define NK(a) (int)(sizeof a / sizeof *a)
 static uint32_t api_MapVirtualKeyExA(CPU *c) {
     uint32_t code = ARG(0), type = ARG(1);
-    if (type == 0) {   /* vk -> scan */
-        for (int i = 0; i < NK(keymap); i++) if (keymap[i].vk == code) return keymap[i].sc;
-        for (int i = 0; i < NK(keymap_ext); i++) if (keymap_ext[i].vk == code) return keymap_ext[i].sc;
-        return 0;
-    }
-    if (type == 1 || type == 3) {   /* scan -> vk */
-        for (int i = 0; i < NK(keymap); i++) if (keymap[i].sc == code) return keymap[i].vk;
-        return 0;
-    }
+    if (type == 0) return key_dik_from_vk(code) & 0x7f;                          /* vk -> scan code */
+    if (type == 1 || type == 3) return code < 0x80 ? key_vk(code) : 0;           /* scan code -> vk */
     if (type == 2) return (code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') || code == ' ' ? code : 0;
     return 0;
 }
@@ -239,9 +204,8 @@ static uint32_t api_ToAsciiEx(CPU *c) {
 }
 static uint32_t api_GetKeyNameTextA(CPU *c) {
     uint32_t lp = ARG(0); int sc = (lp >> 16) & 0xff, ext = (lp >> 24) & 1;
-    const char *n = NULL;
-    if (ext) { for (int i = 0; i < NK(keymap_ext); i++) if (keymap_ext[i].sc == sc) n = keymap_ext[i].name; }
-    if (!n) for (int i = 0; i < NK(keymap); i++) if (keymap[i].sc == sc) n = keymap[i].name;
+    const char *n = sc < 0x80 ? key_name(sc | ext << 7) : NULL;
+    if (!n && sc < 0x80) n = key_name(sc);
     if (!n || !ARG(2)) return 0;
     gstrcpy(ARG(1), n, ARG(2));
     return strlen(n) < ARG(2) ? strlen(n) : ARG(2) - 1;
@@ -254,50 +218,59 @@ static uint32_t api_OffsetRect(CPU *c) {
 }
 
 /* ================= winmm: timers ================= */
-typedef struct { int used, periodic; volatile int stop; uint32_t ms, fn, user, id; pthread_t th; } MMTimer;
+/* a slot belongs to its thread until that has ended: a killed timer's slot is never handed out while the
+   old thread could still look at it. used and stop: under timer_mx */
+typedef struct { int used, stop, periodic; uint32_t ms, fn, user, id; } MMTimer;
 static MMTimer timers[16];
+static pthread_mutex_t timer_mx = PTHREAD_MUTEX_INITIALIZER;
+static int timer_stopped(MMTimer *t) {
+    pthread_mutex_lock(&timer_mx); int r = t->stop; pthread_mutex_unlock(&timer_mx);
+    return r;
+}
 static void *timer_main(void *arg) {
     MMTimer *t = arg;
     CPU *c = rt_new_cpu(0x40000);
     c->thread_id = 900 + t->id;
     t_cpu = c;
-    uint64_t next = 0;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts); next = ts.tv_sec * 1000000ull + ts.tv_nsec / 1000;
+    uint64_t next = game_us();
     do {
         next += t->ms * 1000ull;
-        for (;;) {
-            if (t->stop) return NULL;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            uint64_t now = ts.tv_sec * 1000000ull + ts.tv_nsec / 1000;
-            if (now >= next) { if (now - next > 200000) next = now; break; }
+        for (uint64_t now; !timer_stopped(t) && (now = game_us()) < next; ) {
             uint64_t w = next - now; if (w > 2000) w = 2000;
             struct timespec d = { 0, (long)w * 1000 }; nanosleep(&d, NULL);
         }
-        if (t->stop) return NULL;
+        if (timer_stopped(t)) break;
+        uint64_t now = game_us(); if (now - next > 200000) next = now;   /* far behind: don't catch up */
         rt_invoke(c, t->fn, 5, t->id, 0, t->user, 0, 0);
     } while (t->periodic);
-    t->used = 0;
+    pthread_mutex_lock(&timer_mx); t->used = 0; pthread_mutex_unlock(&timer_mx);
     return NULL;
 }
 static uint32_t api_timeSetEvent(CPU *c) {
-    for (int i = 0; i < 16; i++) if (!timers[i].used) {
-        MMTimer *t = &timers[i];
-        memset(t, 0, sizeof *t);
-        t->used = 1; t->ms = ARG(0) ? ARG(0) : 1; t->fn = ARG(2); t->user = ARG(3); t->periodic = ARG(4) & 1; t->id = i + 1;
-        if (ARG(4) & 0x10) LOG("timeSetEvent: callback-event flags %x unsupported", ARG(4));
-        LOG("timeSetEvent(%u ms, fn %08x, %s)", t->ms, t->fn, t->periodic ? "periodic" : "once");
-        pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-        pthread_create(&t->th, &at, timer_main, t);
-        return t->id;
+    MMTimer *t = NULL;
+    pthread_mutex_lock(&timer_mx);
+    for (int i = 0; i < 16 && !t; i++) if (!timers[i].used) {
+        t = &timers[i];
+        *t = (MMTimer){ 1, 0, ARG(4) & 1, ARG(0) ? ARG(0) : 1, ARG(2), ARG(3), i + 1 };
     }
-    return 0;
+    pthread_mutex_unlock(&timer_mx);
+    if (!t) return 0;
+    uint32_t id = t->id;
+    if (ARG(4) & 0x10) LOG("timeSetEvent: callback-event flags %x unsupported", ARG(4));
+    LOG("timeSetEvent(%u ms, fn %08x, %s)", t->ms, t->fn, t->periodic ? "periodic" : "once");
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &at, timer_main, t)) { pthread_mutex_lock(&timer_mx); t->used = 0; pthread_mutex_unlock(&timer_mx); id = 0; }
+    pthread_attr_destroy(&at);
+    return id;
 }
 static uint32_t api_timeKillEvent(CPU *c) {
     uint32_t id = ARG(0);
-    if (id < 1 || id > 16 || !timers[id - 1].used) return 97;
-    timers[id - 1].stop = 1; timers[id - 1].used = 0;
-    return 0;
+    if (id < 1 || id > 16) return 97;
+    pthread_mutex_lock(&timer_mx);
+    int running = timers[id - 1].used && !timers[id - 1].stop;
+    if (running) timers[id - 1].stop = 1;
+    pthread_mutex_unlock(&timer_mx);
+    return running ? 0 : 97;
 }
 static uint32_t api_mciSendCommandA(CPU *c) { LOG("mciSendCommandA(%x, %x) unsupported", ARG(0), ARG(1)); return 263; }
 

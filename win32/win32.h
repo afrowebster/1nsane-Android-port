@@ -59,7 +59,6 @@ static inline void gstrcpy(uint32_t dst, const char *s, uint32_t max) {
 uint32_t user32_main_hwnd(void);
 void user32_post(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 uint32_t user32_send(CPU *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
-void user32_key_event(int vk, int down);
 void user32_mouse_event(int x, int y, int buttons, int what);
 void user32_activate(int active);
 void user32_quit_request(void);

@@ -151,7 +151,7 @@ def rsa_sign(key, msg):
 def _gtime(t):
     return _tlv(0x18, time.strftime('%Y%m%d%H%M%SZ', time.gmtime(t)).encode())
 
-def make_key(cn='Carmageddon 2 Android port (self-built)'):
+def make_key(cn='1nsane Android port (self-built)'):
     e = 65537
     while True:
         p, q = _prime(1024, e), _prime(1024, e)

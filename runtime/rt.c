@@ -149,10 +149,7 @@ void rt_cpuid(CPU *c) {
 }
 
 uint64_t rt_rdtsc(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    /* pretend 500 MHz */
-    return (uint64_t)ts.tv_sec * 500000000ull + (uint64_t)ts.tv_nsec / 2;
+    return game_us_polled() * 500;   /* pretend 500 MHz */
 }
 
 uint32_t rt_invoke(CPU *c, uint32_t fn, int n, ...) {
